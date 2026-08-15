@@ -56,7 +56,7 @@ class Ebay:
 class Etsy:
     name = "Etsy"
     def __init__(self, cfg): self.cfg = cfg
-    def enabled(self): return bool(self.cfg.etsy_api_key)
+    def enabled(self): return self.cfg.etsy_enabled and bool(self.cfg.etsy_api_key)
     def search(self):
         r = requests.get("https://openapi.etsy.com/v3/application/listings/active",
             params={"keywords": "Epson V600 scanner", "max_price": self.cfg.max_total, "currency": "USD",

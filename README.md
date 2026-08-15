@@ -14,6 +14,8 @@ A small self-hosted service that checks marketplaces throughout the day, records
 
 This conservative behavior avoids false “under $200 delivered” alerts. Facebook’s site may hide listings from logged-out requests. For Facebook-specific browser monitoring, the existing open-source [`ai-marketplace-monitor`](https://github.com/BoPeng/ai-marketplace-monitor) project is a better optional companion; it needs an interactive login and has a larger security/maintenance footprint, so it is not silently bundled here.
 
+Etsy is additionally controlled by `ETSY_ENABLED`. Keep it `false` while the application is awaiting approval, then set it to `true`. At the default three-hour interval the provider makes roughly eight search requests per day and no bursts, well below a 5 QPS / 5,000 QPD allowance.
+
 ## Setup
 
 1. Copy the example settings:

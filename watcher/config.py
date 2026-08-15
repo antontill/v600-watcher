@@ -20,6 +20,7 @@ class Config:
     ebay_client_id: str = os.getenv("EBAY_CLIENT_ID", "")
     ebay_client_secret: str = os.getenv("EBAY_CLIENT_SECRET", "")
     etsy_api_key: str = os.getenv("ETSY_API_KEY", "")
+    etsy_enabled: bool = _bool("ETSY_ENABLED", False)
     interval_minutes: int = max(15, int(os.getenv("CHECK_INTERVAL_MINUTES", "180")))
     startup_delay: int = max(0, int(os.getenv("STARTUP_DELAY_SECONDS", "10")))
     max_total: float = float(os.getenv("MAX_TOTAL_PRICE", "200"))
