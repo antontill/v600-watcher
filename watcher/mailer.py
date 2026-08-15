@@ -41,10 +41,19 @@ def send(cfg, items, subject=None):
     msg["Subject"] = subject or f"V600 Watcher found {len(items)} new match{'es' if len(items) != 1 else ''}"
     lines = []
     for x in items:
-        estimated = x.total * (1 + cfg.estimated_tax_rate)
-        lines.append(f'<li><a href="{html.escape(x.url)}">{html.escape(x.title)}</a><br><b>${estimated:.2f} estimated after tax</b> (${x.item_price:.2f} + ${x.shipping_price:.2f} shipping before tax), {html.escape(x.condition)}, {html.escape(x.provider)}</li>')
+        if x.total is None:
+            cost = "Price/shipping not fully available — verify on listing"
+        else:
+            estimated = x.total * (1 + cfg.estimated_tax_rate)
+            parts = f"${x.item_price:.2f} item + ${x.shipping_price:.2f} shipping"
+            if x.buyer_premium: parts += f" + ${x.buyer_premium:.2f} buyer premium"
+            if x.mandatory_fees: parts += f" + ${x.mandatory_fees:.2f} mandatory fees"
+            cost = f"${estimated:.2f} estimated after tax ({parts}, before tax)"
+        lines.append(f'<li><a href="{html.escape(x.url)}">{html.escape(x.title)}</a><br><b>{cost}</b>, {html.escape(x.condition)}, {html.escape(x.provider)} — {html.escape(x.confidence)}</li>')
     body = "<p>New Epson V600 listing(s) passed every configured filter:</p><ul>" + "".join(lines) + "</ul><p>Tax is an estimate. Confirm condition and final checkout total before buying.</p>"
-    msg.set_content("New V600 matches:\n" + "\n".join(f"${x.total * (1 + cfg.estimated_tax_rate):.2f} estimated after tax — {x.title} {x.url}" for x in items))
+    msg.set_content("New V600 matches:\n" + "\n".join(
+        (f"${x.total * (1 + cfg.estimated_tax_rate):.2f} estimated after tax" if x.total is not None else "Price/shipping requires manual verification")
+        + f" — {x.title} [{x.provider}; {x.confidence}] {x.url}" for x in items))
     msg.add_alternative(body, subtype="html")
     _deliver(s, msg)
     return True

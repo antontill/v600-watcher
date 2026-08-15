@@ -14,6 +14,7 @@ class Watcher:
     def __init__(self, cfg, store):
         self.cfg, self.store, self.providers = cfg, store, providers(cfg)
         self.lock, self.running, self.next_run = threading.Lock(), False, None
+        self.started_at, self.worker_heartbeat, self.worker_error = int(time.time()), None, ""
 
     def check(self):
         if not self.lock.acquire(blocking=False): return
@@ -35,16 +36,36 @@ class Watcher:
                     LOG.exception("%s search failed", provider.name); errors.append(f"{provider.name}: {exc}")
                     self.store.provider_run(started, provider.name, True, seen, str(exc))
             if new:
-                send(self.cfg, new); self.store.mark_alerted(new)
+                try:
+                    if send(self.cfg, new) is False:
+                        raise RuntimeError("no working email configuration")
+                    self.store.mark_alerted(new)
+                except Exception as exc:
+                    LOG.exception("listing email failed")
+                    errors.append(f"Email: {exc}")
             self.store.run(started, len(new), "; ".join(errors))
+            self.worker_heartbeat, self.worker_error = int(time.time()), ""
         finally:
             self.running = False; self.next_run = int(time.time()) + self.cfg.interval_minutes * 60; self.lock.release()
 
     def loop(self):
         time.sleep(self.cfg.startup_delay)
-        if self.cfg.send_startup_email: send(self.cfg, [], "V600 Watcher started")
+        if self.cfg.send_startup_email:
+            try: send(self.cfg, [], "V600 Watcher started")
+            except Exception: LOG.exception("startup email failed")
         while True:
-            self.check(); time.sleep(self.cfg.interval_minutes * 60)
+            try:
+                self.check()
+            except Exception as exc:
+                self.worker_error = str(exc); LOG.exception("worker cycle failed")
+                time.sleep(60); continue
+            time.sleep(self.cfg.interval_minutes * 60)
+
+    def health(self):
+        grace = self.cfg.startup_delay + 120
+        stale = self.worker_heartbeat and time.time() - self.worker_heartbeat > self.cfg.interval_minutes * 120 + 300
+        ok = not self.worker_error and not stale and (self.worker_heartbeat is not None or time.time() - self.started_at < grace)
+        return {"ok": bool(ok), "worker_error": self.worker_error, "last_cycle": self.worker_heartbeat}
 
 
 def handler(watcher):
@@ -52,7 +73,8 @@ def handler(watcher):
         def _json(self, data, status=200):
             body=json.dumps(data).encode(); self.send_response(status); self.send_header("Content-Type","application/json"); self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
         def do_GET(self):
-            if self.path == "/health": return self._json({"ok": True})
+            if self.path == "/health":
+                health=watcher.health(); return self._json(health, 200 if health["ok"] else 503)
             if self.path == "/api/listings": return self._json(watcher.store.recent())
             if self.path == "/api/status": return self._json({"running":watcher.running,"next_run":watcher.next_run,"last_run":watcher.store.last_run(),"providers":watcher.store.provider_status(),"warnings":watcher.cfg.warnings()})
             if self.path != "/": return self._json({"error":"not found"},404)

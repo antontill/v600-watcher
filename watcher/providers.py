@@ -9,9 +9,76 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 import requests
 from .models import Listing
+from .connectors import site_connectors
+from .filtering import MODEL
 
 LOG = logging.getLogger(__name__)
 UA = "V600-Watcher/1.0 (personal shopping alert; contact configured by operator)"
+BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126 Safari/537.36"
+LISTING_PATHS = {
+    "mercari.com": r"/us/item/",
+    "offerup.com": r"/item/detail/",
+    "craigslist.org": r"/d/",
+    "facebook.com/marketplace": r"/marketplace/item/",
+    "poshmark.com": r"/listing/",
+    "bonanza.com": r"/(?:listings|listing)/",
+    "nextdoor.com": r"/for_sale_and_free/",
+    "ebay.com": r"/itm/",
+    "etsy.com": r"/listing/",
+    "shopgoodwill.com": r"/item/",
+    "keh.com": r"/shop/",
+    "bhphotovideo.com": r"/c/product/",
+    "adorama.com": r"/[^/]+\.html$",
+    "mpb.com": r"/product/",
+    "govdeals.com": r"/asset/",
+    "hibid.com": r"/lot/",
+    "estatesales.net": r"/marketplace/items?/",
+    "reddit.com": r"/r/photomarket/comments/",
+}
+SEARCH_PATHS = {
+    "mercari.com": "/us/item/", "offerup.com": "/item/detail/",
+    "craigslist.org": "", "facebook.com/marketplace": "/marketplace/item/",
+    "poshmark.com": "/listing/", "bonanza.com": "/listings/",
+    "nextdoor.com": "/for_sale_and_free/", "ebay.com": "/itm/",
+    "etsy.com": "/listing/",
+    "shopgoodwill.com": "/item/", "keh.com": "/shop/",
+    "bhphotovideo.com": "/c/product/", "adorama.com": "/",
+    "mpb.com": "/product/", "govdeals.com": "/asset/",
+    "hibid.com": "/lot/", "estatesales.net": "/marketplace/item/",
+    "reddit.com": "/r/photomarket/comments/",
+}
+DIRECT_SEARCH = {
+    "offerup.com": "https://offerup.com/search?q=epson%20v600",
+    "craigslist.org": "https://losangeles.craigslist.org/search/sss?query=epson%20v600",
+    "poshmark.com": "https://poshmark.com/search?query=epson%20v600&type=listings",
+    "bonanza.com": "https://www.bonanza.com/items/search?q%5Bsearch_term%5D=epson+v600",
+    "shopgoodwill.com": "https://shopgoodwill.com/categories/listing?st=epson%20v600",
+    "keh.com": "https://www.keh.com/shop/catalogsearch/result/?q=epson%20v600",
+    "bhphotovideo.com": "https://www.bhphotovideo.com/c/search?q=epson%20v600&sts=ma",
+    "adorama.com": "https://www.adorama.com/l/?searchinfo=epson%20v600",
+    "mpb.com": "https://www.mpb.com/en-us/search?q=epson%20v600",
+    "govdeals.com": "https://www.govdeals.com/search?kWord=epson%20v600",
+    "hibid.com": "https://hibid.com/lots?search=epson%20v600",
+    "estatesales.net": "https://www.estatesales.net/marketplace?search=epson%20v600",
+    "reddit.com": "https://www.reddit.com/r/photomarket/search/?q=epson%20v600&restrict_sr=1&sort=new",
+}
+AUCTION_DOMAINS = {"shopgoodwill.com", "govdeals.com", "hibid.com", "estatesales.net"}
+
+
+def price_from_text(text):
+    """Extract an explicitly labeled USD price without mistaking V600 for $600."""
+    patterns = (
+        r"\$\s*([0-9][0-9,]*(?:\.\d{1,2})?)",
+        r"\bUSD\s*\$?\s*([0-9][0-9,]*(?:\.\d{1,2})?)\b",
+        r"\b([0-9][0-9,]*(?:\.\d{1,2})?)\s*(?:US\s*)?dollars?\b",
+        r"\b(?:price|asking|listed(?:\s+at)?|obo)\s*[:\-]?\s*\$?\s*([0-9][0-9,]*(?:\.\d{1,2})?)\b",
+        r"\bV[- ]?600\b.*?(?:[-–—|]\s*|for\s+)([0-9]{2,4}(?:\.\d{1,2})?)(?:\s*(?:obo|firm))?\s*$",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, re.I)
+        if match:
+            return float(match.group(1).replace(",", ""))
+    return None
 
 
 class Ebay:
@@ -78,29 +145,176 @@ class WebDiscovery:
     def enabled(self): return self.cfg.enable_web
 
     def search(self):
-        for domain in self.cfg.web_domains:
+        raw_results = 0
+        on_domain = 0
+        failures = []
+        for index, domain in enumerate(self.cfg.web_domains):
+            if index:
+                time.sleep(2)
             # Keep the query broad: shipping is verified on the listing itself.
             # Search engines sometimes ignore site: filters, so results are also
             # domain-checked below before they enter the database.
-            brand = domain.split(".")[0].replace("www", "")
-            q = f'site:{domain} "Epson V600" scanner {brand}'
+            host = domain.split("/")[0]
+            q = f'site:{host}{SEARCH_PATHS.get(domain, "")} "Epson V600" scanner'
             try:
-                r = requests.get("https://www.bing.com/search", params={"q": q, "format": "rss"},
-                                 headers={"User-Agent": UA}, timeout=20)
-                r.raise_for_status()
-                root = ET.fromstring(r.text)
-                for node in root.findall(".//item")[:10]:
-                    url = node.findtext("link", ""); title = html.unescape(node.findtext("title", ""))
-                    if domain.split("/")[0] not in urllib.parse.urlparse(url).netloc:
+                direct = self._direct_results(domain)
+                if direct:
+                    for url, title, metadata in direct:
+                        raw_results += 1
+                        on_domain += 1
+                        item = self._inspect(domain, title, url)
+                        if item.item_price is None: item.item_price = metadata.get("price")
+                        if not item.image_url: item.image_url = metadata.get("image", "")
+                        if item.condition == "unknown": item.condition = metadata.get("condition", "unknown")
+                        if metadata.get("ships"):
+                            item.ships = True
+                            item.shipping_price = 0.0
+                        if domain in AUCTION_DOMAINS:
+                            item.confidence = "current auction price; final price and shipping require review"
+                        yield item
+                    continue
+                used_fallback = False
+                try:
+                    results = self._search_results(q)
+                except Exception as primary_exc:
+                    LOG.warning("Yahoo discovery failed for %s: %s; trying DuckDuckGo", domain, primary_exc)
+                    results = self._search_results(q, duckduckgo=True)
+                    used_fallback = True
+                matched = 0
+                for raw_url, raw_title in results:
+                    raw_results += 1
+                    url = self._result_url(raw_url)
+                    title = html.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
+                    if not self._listing_url(domain, url):
                         continue
+                    matched += 1
+                    on_domain += 1
                     yield self._inspect(domain, title, url)
+                if not matched and not used_fallback:
+                    # Yahoo can ignore site: filters. DuckDuckGo is a useful
+                    # per-domain fallback but is not queried unless needed.
+                    for raw_url, raw_title in self._search_results(q, duckduckgo=True):
+                        raw_results += 1
+                        url = self._result_url(raw_url)
+                        title = html.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
+                        if not self._listing_url(domain, url):
+                            continue
+                        on_domain += 1
+                        yield self._inspect(domain, title, url)
             except Exception as exc:
                 LOG.warning("web discovery failed for %s: %s", domain, exc)
+                failures.append(f"{domain}: {exc}")
+        if failures:
+            raise RuntimeError("; ".join(failures))
+        if raw_results and not on_domain:
+            raise RuntimeError(
+                f"search returned {raw_results} results but none belonged to the configured marketplaces"
+            )
+
+    @staticmethod
+    def _search_results(query, duckduckgo=False):
+        if duckduckgo:
+            url = "https://html.duckduckgo.com/html/"
+            params = {"q": query}
+            pattern = r'class=["\']result__a["\'][^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>'
+        else:
+            url = "https://search.yahoo.com/search"
+            params = {"p": query, "n": 30}
+            pattern = r'<h3[^>]*>.*?<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>'
+        response = requests.get(url, params=params, headers={"User-Agent": UA}, timeout=20)
+        response.raise_for_status()
+        return re.findall(pattern, response.text, re.I | re.S)[:15]
+
+    @classmethod
+    def _direct_results(cls, domain):
+        search_url = DIRECT_SEARCH.get(domain)
+        if not search_url:
+            return []
+        try:
+            response = requests.get(search_url, headers={"User-Agent": BROWSER_UA}, timeout=30)
+            response.raise_for_status()
+        except Exception as exc:
+            LOG.warning("direct discovery failed for %s: %s", domain, exc)
+            return []
+        if domain == "offerup.com":
+            parsed = offerup_search(response.text, search_url)
+            return [(x["url"], x["title"], x) for x in parsed[:15]]
+        if domain == "bonanza.com":
+            parsed = bonanza_search(response.text, search_url)
+            return [(x["url"], x["title"], x) for x in parsed[:15]]
+        found = []
+        for match in re.finditer(
+                r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+                response.text, re.I | re.S):
+            href, body = match.groups()
+            url = urllib.parse.urljoin(search_url, html.unescape(href).replace(r"\/", "/"))
+            if not cls._listing_url(domain, url) or any(old[0] == url for old in found):
+                continue
+            title = html.unescape(re.sub(r"<[^>]+>", " ", body))
+            title = re.sub(r"\s+", " ", title).strip()
+            if not title:
+                parts = urllib.parse.urlparse(url).path.rstrip("/").split("/")
+                slug = parts[-2] if parts[-1].isdigit() and len(parts) > 1 else parts[-1]
+                slug = urllib.parse.unquote(slug)
+                title = re.sub(r"[-_]+", " ", slug)
+            if not MODEL.search(title):
+                continue
+            nearby = response.text[max(0, match.start() - 700):match.end() + 700]
+            prices = list(re.finditer(r"\$\s*([0-9][0-9,]*(?:\.\d{1,2})?)", nearby))
+            center = min(700, match.start())
+            closest = min(prices, key=lambda x: abs(x.start() - center)) if prices else None
+            price = float(closest.group(1).replace(",", "")) if closest else price_from_text(title)
+            found.append((url, title, {"price": price}))
+            if len(found) == 15:
+                break
+        return found
+
+    @staticmethod
+    def _result_url(raw_url):
+        raw_url = html.unescape(raw_url)
+        if raw_url.startswith("//"):
+            raw_url = "https:" + raw_url
+        parsed = urllib.parse.urlparse(raw_url)
+        if parsed.netloc.endswith("search.yahoo.com"):
+            match = re.search(r"/RU=(.*?)/RK=", parsed.path)
+            if match:
+                return urllib.parse.unquote(match.group(1))
+        if parsed.netloc.endswith("duckduckgo.com"):
+            return urllib.parse.parse_qs(parsed.query).get("uddg", [raw_url])[0]
+        return raw_url
+
+    @staticmethod
+    def _listing_url(domain, url):
+        parsed = urllib.parse.urlparse(url)
+        host = domain.split("/")[0]
+        if not (parsed.netloc == host or parsed.netloc.endswith("." + host)):
+            return False
+        return bool(re.search(LISTING_PATHS.get(domain, r"."), parsed.path, re.I))
 
     def _inspect(self, domain, title, url):
         item = Listing(domain, hashlib.sha256(url.encode()).hexdigest()[:24], title, url,
-                       None, None, condition="unknown", confidence="discovery only")
+                       price_from_text(title),
+                       None, condition="unknown", confidence="discovery only")
         try:
+            if domain == "poshmark.com":
+                post_id = re.search(r"([0-9a-f]{24})(?:[/?]|$)", url, re.I)
+                if post_id:
+                    detail = requests.get(
+                        f"https://poshmark.com/vm-rest/posts/{post_id.group(1)}",
+                        headers={"User-Agent": BROWSER_UA, "Accept": "application/json"}, timeout=20)
+                    detail.raise_for_status()
+                    parsed = poshmark_post(detail.json(), url)
+                    if parsed["title"]:
+                        item.title = parsed["title"]
+                        item.item_price = parsed["price"]
+                        item.currency = parsed["currency"]
+                        item.condition = parsed["condition"] if parsed["available"] else "sold out"
+                        item.fixed_price = item.item_price is not None
+                        item.ships = True
+                        item.shipping_price = 7.97
+                        item.image_url = parsed["image"]
+                        item.confidence = "price and standard shipping verified"
+                        return item
             r = requests.get(url, headers={"User-Agent": UA}, timeout=15, allow_redirects=True)
             if r.status_code != 200 or len(r.content) > 4_000_000: return item
             scripts = re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', r.text, re.I | re.S)
@@ -119,6 +333,9 @@ class WebDiscovery:
                     item.currency = offer.get("priceCurrency", "USD")
                     item.fixed_price = item.item_price is not None
                     item.condition = str(obj.get("itemCondition", "used")).rsplit("/", 1)[-1]
+                    availability = str(offer.get("availability", "")).rsplit("/", 1)[-1]
+                    if availability.lower() in {"soldout", "outofstock", "discontinued"}:
+                        item.condition = "sold out"
                     item.confidence = "price verified; shipping needs review"
                     item.image_url = obj.get("image", "") if isinstance(obj.get("image", ""), str) else ""
                     # Never guess shipping cost or eligibility.
@@ -129,4 +346,4 @@ class WebDiscovery:
 
 
 def providers(cfg):
-    return [Ebay(cfg), Etsy(cfg), WebDiscovery(cfg)]
+    return [Ebay(cfg), Etsy(cfg), *site_connectors(cfg)]
