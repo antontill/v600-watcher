@@ -1,0 +1,19 @@
+services:
+  watcher:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      # SELinux relabeling is needed on Fedora/RHEL hosts.
+      - ./data:/data:Z
+      # Reuse Uptime Kuma's active SMTP notification without copying secrets.
+      - /srv/docker/Kuma/config:/kuma:ro,z
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
