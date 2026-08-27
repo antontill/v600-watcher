@@ -211,3 +211,110 @@ note per your standard), erased/suppressed views.
   https://www.ptc.com/en/support/article/CS390302
 - PTC article CS409184 — initializing ProXsec from ProXsecMdlname:
   https://www.ptc.com/en/support/article/CS409184
+
+---
+
+# Round 2 — follow-up after the codex investigation (2026-08-27)
+
+Codex's recap confirmed most of round 1 and improved on it: **classic C in Creo 10 does
+have the view→section mapping** (`ProDrawingViewSectionTypeGet`,
+`ProDrawingView2DSectionNumberGet`, `ProDrawingView2DSectionGet`) — good. The two
+remaining blockers are (a) `ProDrawingView2DSectionGet` returning null `reference` and
+null `arrow_view`, and (b) the missing Object TOOLKIT C++ SDK. Follow-up research on both:
+
+## 1. The null `arrow_view` is probably a *data* gap, not (only) an API gap — test this first
+
+The model being sectioned (`9900904-103-01B_REL1`, released legacy assembly, 24 sections
+A–AA) very likely carries **legacy-style cross-sections** — created before PTC's modern
+xsec data model (xsec-as-feature). Two pieces of evidence this matters:
+
+- The C API ships `ProXsecOldToNewConvert()`, documented as "converts the legacy cross
+  sections to new cross section features … for the specified model". PTC would not ship a
+  converter if old and new sections carried the same data.
+- PTC article CS81845 documents that legacy assemblies' sections don't appear normally
+  until "upconverted".
+
+If the sections are legacy, the modern per-view section metadata (the `reference` and
+`arrow_view` outputs) plausibly **was never populated** — the arrow relationship predates
+that data model. The API can't return what the file doesn't store.
+
+**Cheap test (read-only):** for each xsec from `ProSolidXsecVisit`, call
+`ProXsecIsFeature()` / `ProXsecFeatureGet()`. All false → legacy sections → data-gap
+hypothesis confirmed for this dataset.
+
+**Decisive experiment (on scratch COPIES only — the converter modifies the model):**
+copy model + drawing, run `ProXsecOldToNewConvert()` (or in the UI re-add arrows for one
+section), regenerate, re-run `ProDrawingView2DSectionGet`. If `arrow_view` populates on
+the converted copy, the production answer for legacy drawings cannot come from this call —
+and, important expectation-setting, **OTK C++ `GetSection2DInstructions()` will likely be
+null for the same reason on the same data**. Don't burn days installing OTK before running
+this test.
+
+Also: the definitive statement of when `arrow_view` may be null is the doc comment block
+above `ProDrawingView2DSectionGet` in the local `ProDrawing.h` — PTC headers carry the
+full parameter docs. Read the comments for the whole `ProDrawingView2DSection*` /
+`ProDrawingViewSectionTypeGet` family; if there is a `...2DSectionAdd/Set` sibling, its
+input arguments reveal exactly what Creo stores per view-section (and therefore what Get
+can ever return).
+
+## 2. Installing Creo Object TOOLKIT C++ (it ships with Creo, it's an installer option)
+
+- OTK C++ is an optional component of the **Creo Parametric installer, under
+  "API Toolkits" → "Creo Object TOOLKIT C++"**. Re-run/modify the installation from the
+  same 10.0.4.0 media (IT can add the component without touching the rest).
+- It lands under the Creo load point at `<CREO_INSTALL>\Common Files\otk\otk_cpp\`
+  (headers in `...\otk\otk_cpp\include`; an `otk_install.zip` also appears under
+  `<machine_type>\obj`).
+- Documented VS settings: include dirs
+  `$(CREO_INSTALL)\otk\otk_cpp\include;$(CREO_INSTALL)\protoolkit\includes`; link
+  `otk_cpp.lib; otk_222.lib; protoolkit_NU.lib; ucore.lib; udata.lib; netapi32.lib;
+  wsock32.lib; psapi.lib; mpr.lib; ws2_32.lib`.
+- Licensing/unlock is the same story as the existing TOOLKIT app.
+- First action once installed, before writing any code: grep `Section2DInstructions` in
+  `wfcView2D.h` and in the doc folder's `otk_methods.txt` to see the class's actual
+  members (xsec reference, arrow/display view, area type…).
+
+## 3. If the arrow relationship truly isn't stored (legacy data): displayed-graphics fallback
+
+The manual-selection experiment proved the ground truth lives in the *displayed graphics*:
+picking the cutting line on Sheet 10 resolved to destination view 95/Sheet 11, but exposed
+no enumerable entity. A production-safe way to read that same ground truth without clicks:
+
+**Per-sheet export + letter scan.** Batch-export every sheet to DXF/DWG (set the sheet
+with `ProDrawingSheetCurrentSet`, then the drawing export path — `ProOutputFileMdlnameWrite`
+/ `ProMdlExport` family with the DXF/DWG type; exact function per the local Export chapter),
+then parse the exported file for **standalone section-letter TEXT entities** ("U" at the
+two arrow ends), as opposed to view-title texts ("SECTION U-U") and to the notes already
+inventoried. A sheet that contains standalone "U" arrow letters but not the "SECTION U-U"
+view is the cutting-line source sheet, and the text coordinates give the source zone
+directly. Read-only, fully automatic, and works on legacy data because it reads what Creo
+draws rather than what the file's metadata stores. (DXF is the friendliest to parse;
+worst case PDF/PLT text extraction works too.)
+
+Cross-check letters against the model xsec inventory (already built) to avoid false hits
+from ordinary single-letter notes; require exactly-two occurrences near a view outline's
+edge for confidence, and flag ambiguity for human review rather than guessing.
+
+## 4. Small corrections to round 1 based on codex's findings
+
+- Classic C *does* expose per-view section identity in Creo 10 —
+  `ProDrawingView2DSectionGet` works (round 1 assumed OTK-only). The gap is narrower than
+  assumed: only the **arrow/cutting-line placement view** is missing, and possibly only
+  for legacy sections.
+- `ProDrawingViewParentGet` returns `PRO_TK_NOT_FOUND` for these section views — expected
+  in hindsight: Creo projections must live on the parent's sheet, so any *cross-sheet*
+  section view is necessarily a general view with no parent. The parent-view heuristic
+  (round-1 Option C) is useless precisely in the cross-sheet case this tool exists for.
+- The cutting line is confirmed not to be a `draft_ent`, and its selection carries no
+  usable model item — consistent with it being view-owned generated graphics.
+
+## Round-2 sources
+
+- ProXsecOldToNewConvert (Creating and Modifying Cross Sections, protoolkit_plus):
+  https://support.ptc.com/help/creo_toolkit/protoolkit_plus/usascii/creo_toolkit/user_guide/Creating_and_Modifying_Cross_Sections.html
+- PTC article CS81845 — legacy models' cross sections need upconversion:
+  https://www.ptc.com/en/support/article/cs81845
+- OTK C++ installation & overview ("Overview of Creo Object TOOLKIT C++"):
+  https://support.ptc.com/help/creo_toolkit/otk_cpp_plus/usascii/creo_toolkit/user_guide/Installing_Creo_Object_TOOLKIT_C_.html
+- OTK C++ "Using the Microsoft Visual Studio Solution" (include dirs / libs):
+  https://support.ptc.com/help/creo_toolkit/otk_cpp_pma/r11.0/usascii/creo_toolkit/user_guide/Using_the_Microsoft_Visual_Studio_Solution.html
